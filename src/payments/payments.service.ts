@@ -1,0 +1,137 @@
+import { ConflictException, Injectable, NotFoundException, OnModuleDestroy } from '@nestjs/common';
+import { createHash, randomUUID } from 'node:crypto';
+import Redis from 'ioredis';
+import { Pool } from 'pg';
+import { ReceiptAdapter, ReceiptItemInput } from './receipt.adapter';
+import { YooKassaProvider } from './yookassa.provider';
+import { PaymentRequest } from './payment-provider.interface';
+
+@Injectable()
+export class PaymentsService implements OnModuleDestroy {
+  private readonly redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379', { lazyConnect: true, maxRetriesPerRequest: 2 });
+  private readonly db = new Pool({ connectionString: process.env.DATABASE_URL });
+  constructor(private readonly provider: YooKassaProvider, private readonly receipts: ReceiptAdapter) {}
+  async onModuleDestroy() {
+    if (this.redis.status === 'ready') await this.redis.quit().catch(() => undefined);
+    else this.redis.disconnect();
+    await this.db.end();
+  }
+
+  async create(input: any, idempotencyKey: string, mode: 'widget' | 'link' = 'widget') {
+    const amount = Number(input.amount);
+    if (!Number.isFinite(amount) || amount <= 0 || Math.round(amount * 100) !== amount * 100) throw new ConflictException('Сумма должна быть положительной и указана с точностью до копеек');
+    if (!input.customerId) throw new ConflictException('Требуется customerId');
+    const requestHash = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+    const cacheKey = `idempotency:${idempotencyKey}`;
+    await this.redis.connect().catch((e: any) => { if (!String(e.message).includes('already')) throw e; });
+    const cached = await this.redis.get(cacheKey);
+    if (cached) {
+      const value = JSON.parse(cached);
+      if (value.requestHash !== requestHash) throw new ConflictException('Ключ идемпотентности уже использован для другого запроса');
+      if (value.response) return value.response;
+    }
+
+    const claim = await this.redis.set(`${cacheKey}:lock`, '1', 'PX', 30000, 'NX');
+    if (!claim) {
+      const existing = await this.db.query('SELECT request_hash, response FROM idempotency_records WHERE idempotency_key=$1', [idempotencyKey]);
+      if (existing.rowCount) {
+        if (existing.rows[0].request_hash !== requestHash) throw new ConflictException('Ключ идемпотентности уже использован для другого запроса');
+        if (existing.rows[0].response) return existing.rows[0].response;
+      }
+      throw new ConflictException('Запрос с этим ключом уже обрабатывается');
+    }
+    try {
+      const reservation = await this.db.query(
+        `INSERT INTO idempotency_records(idempotency_key, request_hash) VALUES ($1,$2)
+         ON CONFLICT (idempotency_key) DO NOTHING RETURNING idempotency_key`, [idempotencyKey, requestHash],
+      );
+      if (!reservation.rowCount) {
+        const existing = await this.db.query('SELECT request_hash,response FROM idempotency_records WHERE idempotency_key=$1', [idempotencyKey]);
+        if (existing.rows[0].request_hash !== requestHash) throw new ConflictException('Ключ идемпотентности уже использован для другого запроса');
+        if (existing.rows[0].response) return existing.rows[0].response;
+      }
+      const receipt = this.receipts.build(input.items, { email: input.email, phone: input.phone });
+      const receiptTotal = input.items.reduce((sum: number, item: ReceiptItemInput) => sum + Math.round(item.amount * 100) * item.quantity, 0);
+      if (receiptTotal !== Math.round(amount * 100)) throw new ConflictException('Сумма позиций чека не совпадает с суммой платежа');
+      const paymentId = randomUUID();
+      const total = BigInt(Math.round(amount * 100));
+      await this.db.query(
+        `INSERT INTO payments(id,idempotency_key,provider,amount,currency,status) VALUES($1,$2,'yookassa',$3,'RUB','pending')
+         ON CONFLICT(idempotency_key) DO NOTHING`, [paymentId, idempotencyKey, total.toString()],
+      );
+      const payment = await this.db.query('SELECT id,external_id,status,amount,currency FROM payments WHERE idempotency_key=$1', [idempotencyKey]);
+      const local = payment.rows[0];
+      await this.db.query('INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4)', [randomUUID(), local.id, 'payment.create.request', JSON.stringify(input)]);
+      const providerRequest: PaymentRequest = {
+        amount: { value: (amount).toFixed(2), currency: 'RUB' },
+        description: String(input.description ?? 'Оплата заказа').slice(0, 128),
+        confirmation: mode === 'widget' ? { type: 'embedded' } : { type: 'redirect', return_url: input.returnUrl ?? process.env.PAYMENT_RETURN_URL ?? 'http://localhost:3000/payment/complete' },
+        capture: true, save_payment_method: Boolean(input.savePaymentMethod), merchant_customer_id: String(input.customerId), receipt,
+        metadata: { local_payment_id: local.id },
+      };
+      await this.db.query('INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4)', [randomUUID(), local.id, 'payment.provider.create.request', JSON.stringify(providerRequest)]);
+      const external = local.external_id
+        ? await this.provider.getPayment(local.external_id)
+        : await this.provider.createPayment(providerRequest, idempotencyKey);
+      await this.db.query('UPDATE payments SET external_id=$1,status=$2,updated_at=now() WHERE id=$3', [external.id, external.status, local.id]);
+      await this.db.query('INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4)', [randomUUID(), local.id, 'payment.create.response', JSON.stringify(external)]);
+      const response = { paymentId: local.id, providerPaymentId: external.id, status: external.status, amount: external.amount, confirmationToken: external.confirmation?.confirmation_token, paymentUrl: external.confirmation?.confirmation_url };
+      await this.db.query('UPDATE idempotency_records SET payment_id=$1,response=$2,updated_at=now() WHERE idempotency_key=$3', [local.id, response, idempotencyKey]);
+      await this.redis.set(cacheKey, JSON.stringify({ requestHash, response }), 'EX', 86400);
+      return response;
+    } finally { await this.redis.del(`${cacheKey}:lock`); }
+  }
+
+  async handleWebhook(body: any, rawPayload: string) {
+    if (!(await this.provider.verifyWebhook(body))) throw new ConflictException('Webhook не прошел проверку статуса в ЮKassa');
+    const object = body.object;
+    const externalPaymentId = body.event.startsWith('refund.') ? object.payment_id : object.id;
+    const found = await this.db.query('SELECT id FROM payments WHERE external_id=$1', [externalPaymentId]);
+    if (!found.rowCount) throw new NotFoundException('Платеж не найден');
+    const paymentId = found.rows[0].id;
+    const client = await this.db.connect();
+    try {
+      await client.query('BEGIN');
+      if (body.event.startsWith('payment.')) await client.query('UPDATE payments SET status=$1,updated_at=now() WHERE id=$2', [object.status, paymentId]);
+      await client.query('INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4::jsonb)', [randomUUID(), paymentId, body.event, rawPayload]);
+      if (object.status === 'succeeded' && object.payment_method?.id && object.payment_method?.saved) {
+        const requestEvent = await client.query(`SELECT raw_payload FROM payment_events WHERE payment_id=$1 AND event_type='payment.create.request' ORDER BY created_at DESC LIMIT 1`, [paymentId]);
+        const requestPayload = requestEvent.rows[0]?.raw_payload ?? {};
+        const contact = requestPayload.receipt?.customer ?? {};
+        await client.query(`INSERT INTO payment_methods(customer_id,provider,provider_method_id,card_last4,customer_email,customer_phone,active)
+          VALUES($1,'yookassa',$2,$3,$4,$5,true) ON CONFLICT(provider_method_id) DO NOTHING`,
+        [String(object.merchant_customer_id ?? ''), object.payment_method.id, object.payment_method.card?.last4 ?? null, contact.email ?? null, contact.phone ?? null]);
+      }
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; }
+    finally { client.release(); }
+    return { accepted: true };
+  }
+
+  async getPayment(id: string) {
+    const result = await this.db.query('SELECT id,external_id,status,amount,currency,created_at FROM payments WHERE id=$1 OR external_id=$1', [id]);
+    if (!result.rowCount) throw new NotFoundException('Платеж не найден');
+    return result.rows[0];
+  }
+
+  async capture(id: string, idempotencyKey: string) {
+    const result = await this.db.query('SELECT id,external_id,amount,currency,status FROM payments WHERE id=$1 OR external_id=$1', [id]);
+    if (!result.rowCount || !result.rows[0].external_id) throw new NotFoundException('Платеж не найден');
+    const payment = result.rows[0];
+    await this.db.query('INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4)', [randomUUID(), payment.id, 'payment.capture.request', JSON.stringify({ payment_id: payment.external_id })]);
+    const external = await this.provider.capturePayment(payment.external_id, undefined, idempotencyKey);
+    await this.db.query('UPDATE payments SET status=$1,updated_at=now() WHERE id=$2', [external.status, payment.id]);
+    await this.db.query('INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4)', [randomUUID(), payment.id, 'payment.capture.response', JSON.stringify(external)]);
+    return { paymentId: payment.id, providerPaymentId: external.id, status: external.status };
+  }
+
+  async refund(id: string, amount: number, idempotencyKey: string) {
+    if (!Number.isFinite(amount) || amount <= 0 || Math.round(amount * 100) !== amount * 100) throw new ConflictException('Сумма возврата должна быть положительной и указана с точностью до копеек');
+    const result = await this.db.query('SELECT id,external_id FROM payments WHERE id=$1 OR external_id=$1', [id]);
+    if (!result.rowCount || !result.rows[0].external_id) throw new NotFoundException('Платеж не найден');
+    await this.db.query('INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4)', [randomUUID(), result.rows[0].id, 'payment.refund.request', JSON.stringify({ payment_id: result.rows[0].external_id, amount: { value: amount.toFixed(2), currency: 'RUB' } })]);
+    const external = await this.provider.refund(result.rows[0].external_id, { value: amount.toFixed(2), currency: 'RUB' }, idempotencyKey);
+    await this.db.query('INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4)', [randomUUID(), result.rows[0].id, 'payment.refund.response', JSON.stringify(external)]);
+    return external;
+  }
+}

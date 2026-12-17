@@ -1,0 +1,88 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PaymentStatus {
+  pending
+  waiting_for_capture
+  succeeded
+  canceled
+}
+
+model Payment {
+  id             String         @id @default(uuid()) @db.Uuid
+  idempotencyKey String         @unique @map("idempotency_key") @db.VarChar(255)
+  provider       String         @db.VarChar(50)
+  externalId     String?        @map("external_id") @db.VarChar(255)
+  amount         BigInt         // Сумма в минорных единицах (копейки/центы)
+  currency       String         @db.VarChar(3)
+  status         PaymentStatus  @default(pending)
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt      DateTime       @updatedAt @map("updated_at") @db.Timestamptz()
+
+  events         PaymentEvent[]
+  idempotencyRecord IdempotencyRecord?
+
+  @@map("payments")
+}
+
+model PaymentEvent {
+  id         String   @id @default(uuid()) @db.Uuid
+  paymentId  String   @map("payment_id") @db.Uuid
+  eventType  String   @map("event_type") @db.VarChar(50)
+  rawPayload Json     @map("raw_payload") @db.JsonB
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  payment    Payment  @relation(fields: [paymentId], references: [id])
+
+  @@map("payment_events")
+}
+
+model IdempotencyRecord {
+  idempotencyKey String   @id @map("idempotency_key") @db.VarChar(255)
+  requestHash    String   @map("request_hash") @db.Char(64)
+  paymentId      String?  @unique @map("payment_id") @db.Uuid
+  response       Json?
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz()
+  payment        Payment? @relation(fields: [paymentId], references: [id])
+
+  @@map("idempotency_records")
+}
+
+model PaymentMethod {
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  customerId       String         @map("customer_id") @db.VarChar(255)
+  provider         String         @db.VarChar(50)
+  providerMethodId String         @unique @map("provider_method_id") @db.VarChar(255)
+  cardLast4        String?        @map("card_last4") @db.VarChar(4)
+  customerEmail    String?        @map("customer_email") @db.VarChar(254)
+  customerPhone    String?        @map("customer_phone") @db.VarChar(20)
+  active           Boolean        @default(true)
+  createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz()
+  subscriptions    Subscription[]
+
+  @@map("payment_methods")
+}
+
+model Subscription {
+  id              String       @id @db.Uuid
+  customerId      String       @map("customer_id") @db.VarChar(255)
+  paymentMethodId String       @map("payment_method_id") @db.Uuid
+  amount          BigInt
+  currency        String       @default("RUB") @db.VarChar(3)
+  intervalDays    Int          @map("interval_days")
+  active          Boolean      @default(true)
+  nextChargeAt    DateTime     @map("next_charge_at") @db.Timestamptz()
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt       DateTime     @updatedAt @map("updated_at") @db.Timestamptz()
+  paymentMethod   PaymentMethod @relation(fields: [paymentMethodId], references: [id])
+
+  @@index([active, nextChargeAt])
+  @@map("subscriptions")
+}
