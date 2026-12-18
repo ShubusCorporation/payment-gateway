@@ -1,16 +1,24 @@
-import { ConflictException, Injectable, NotFoundException, OnModuleDestroy } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException, OnModuleDestroy, Inject, forwardRef } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
 import { Pool } from 'pg';
 import { ReceiptAdapter, ReceiptItemInput } from './receipt.adapter';
 import { YooKassaProvider } from './yookassa.provider';
 import { PaymentRequest } from './payment-provider.interface';
+import { RecurringProcessor } from '../subscriptions/recurring.processor';
 
 @Injectable()
 export class PaymentsService implements OnModuleDestroy {
   private readonly redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379', { lazyConnect: true, maxRetriesPerRequest: 2 });
   private readonly db = new Pool({ connectionString: process.env.DATABASE_URL });
-  constructor(private readonly provider: YooKassaProvider, private readonly receipts: ReceiptAdapter) {}
+
+  constructor(
+    private readonly provider: YooKassaProvider,
+    private readonly receipts: ReceiptAdapter,
+    @Inject(forwardRef(() => RecurringProcessor))
+    private readonly recurringProcessor: RecurringProcessor,
+  ) {}
+
   async onModuleDestroy() {
     if (this.redis.status === 'ready') await this.redis.quit().catch(() => undefined);
     else this.redis.disconnect();
@@ -83,30 +91,145 @@ export class PaymentsService implements OnModuleDestroy {
   }
 
   async handleWebhook(body: any, rawPayload: string) {
-    if (!(await this.provider.verifyWebhook(body))) throw new ConflictException('Webhook не прошел проверку статуса в ЮKassa');
+    if (!(await this.provider.verifyWebhook(body))) {
+      throw new ConflictException('Webhook не прошел проверку статуса в ЮKassa');
+    }
     const object = body.object;
     const externalPaymentId = body.event.startsWith('refund.') ? object.payment_id : object.id;
-    const found = await this.db.query('SELECT id FROM payments WHERE external_id=$1', [externalPaymentId]);
-    if (!found.rowCount) throw new NotFoundException('Платеж не найден');
-    const paymentId = found.rows[0].id;
     const client = await this.db.connect();
+
+    let subscriptionToRenew: { id: string; intervalMs: number; nextChargeAt: Date } | null = null;
+    let failedCharge: { subscriptionId: string; attempt: number; reason?: string } | null = null;
+
     try {
       await client.query('BEGIN');
-      if (body.event.startsWith('payment.')) await client.query('UPDATE payments SET status=$1,updated_at=now() WHERE id=$2', [object.status, paymentId]);
-      await client.query('INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4::jsonb)', [randomUUID(), paymentId, body.event, rawPayload]);
+
+      // Блокируем строку платежа и получаем его статус ДО прихода вебхука
+      const found = await client.query(
+        'SELECT id, status FROM payments WHERE external_id=$1 FOR UPDATE',
+        [externalPaymentId],
+      );
+      if (!found.rowCount) throw new NotFoundException('Платеж не найден');
+
+      const paymentId = found.rows[0].id;
+      const previousStatus = found.rows[0].status;
+
+      if (body.event.startsWith('payment.')) {
+        await client.query('UPDATE payments SET status=$1,updated_at=now() WHERE id=$2', [
+          object.status,
+          paymentId,
+        ]);
+      }
+
+      await client.query(
+        'INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4::jsonb)',
+        [randomUUID(), paymentId, body.event, rawPayload],
+      );
+
+      // Сохранение карты при первой оплате (ваш существующий код)
       if (object.status === 'succeeded' && object.payment_method?.id && object.payment_method?.saved) {
-        const requestEvent = await client.query(`SELECT raw_payload FROM payment_events WHERE payment_id=$1 AND event_type='payment.create.request' ORDER BY created_at DESC LIMIT 1`, [paymentId]);
+        const requestEvent = await client.query(
+          `SELECT raw_payload FROM payment_events WHERE payment_id=$1 AND event_type='payment.create.request' ORDER BY created_at DESC LIMIT 1`,
+          [paymentId],
+        );
         const requestPayload = requestEvent.rows[0]?.raw_payload ?? {};
         const contact = requestPayload.receipt?.customer ?? {};
-        await client.query(`INSERT INTO payment_methods(customer_id,provider,provider_method_id,card_last4,customer_email,customer_phone,active)
-          VALUES($1,'yookassa',$2,$3,$4,$5,true) ON CONFLICT(provider_method_id) DO NOTHING`,
-        [String(object.merchant_customer_id ?? ''), object.payment_method.id, object.payment_method.card?.last4 ?? null, contact.email ?? null, contact.phone ?? null]);
+        await client.query(
+          `INSERT INTO payment_methods(customer_id,provider,provider_method_id,card_last4,customer_email,customer_phone,active)
+           VALUES($1,'yookassa',$2,$3,$4,$5,true) ON CONFLICT(provider_method_id) DO NOTHING`,
+          [
+            String(object.merchant_customer_id ?? ''),
+            object.payment_method.id,
+            object.payment_method.card?.last4 ?? null,
+            contact.email ?? null,
+            contact.phone ?? null,
+          ],
+        );
       }
+
+      /**
+       * Asynchronous Recurring Subscription Finalization (Webhook Fallback):
+       *
+       * Why this is needed:
+       * - When `RecurringProcessor` initiates an auto-charge via `chargeRecurring()`, YooKassa may respond
+       *   synchronously with `pending` instead of an immediate `succeeded` or `canceled` status.
+       * - In that case, the BullMQ worker exits without advancing `nextChargeAt` or scheduling retries,
+       *   delegating finalization to this webhook handler.
+       *
+       * Concurrency & Idempotency Guarantees:
+       * - `SELECT ... FOR UPDATE` on `payments` serializes concurrent execution if YooKassa delivers the
+       *   webhook at the exact same millisecond that `RecurringProcessor` receives its HTTP response.
+       * - Checking `previousStatus !== 'succeeded'` ensures the subscription is renewed and the next
+       *   BullMQ job is scheduled strictly once—even if the synchronous worker already finalized the cycle
+       *   or if YooKassa retries the same webhook multiple times.
+       * - Similarly, checking `previousStatus === 'pending'` on `canceled` events prevents duplicate dunning
+       *   retries when `RecurringProcessor` has already handled a synchronous cancellation in its `catch` block.
+       * - All BullMQ scheduling calls (`schedule` / `handleChargeFailure`) are deferred until AFTER `COMMIT`
+       *   so Redis never receives jobs for rolled-back database transactions.
+       */
+
+      // 1. Асинхронный успех рекуррентного платежа (был pending -> стал succeeded)
+      const subscriptionId = object.metadata?.subscription_id;
+      if (subscriptionId && previousStatus !== 'succeeded' && object.status === 'succeeded') {
+        // Explicitly cast `$1::uuid` because `subscriptionId` arrives from gateway metadata as a plain string,
+        // while `subscriptions.id` is defined as `@db.Uuid` in PostgreSQL.
+        const subRes = await client.query(
+          'SELECT id, interval_days FROM subscriptions WHERE id=$1::uuid AND active=true FOR UPDATE',
+          [subscriptionId],
+        );
+
+        if (subRes.rowCount) {
+          const intervalMs = Number(subRes.rows[0].interval_days) * 86_400_000;
+          const nextChargeAt = new Date(Date.now() + intervalMs);
+
+          await client.query(
+            'UPDATE subscriptions SET next_charge_at=$1, updated_at=now() WHERE id=$2::uuid',
+            [nextChargeAt, subscriptionId],
+          );
+
+          subscriptionToRenew = { id: subscriptionId, intervalMs, nextChargeAt };
+        }
+      }
+
+      // 2. Асинхронный отказ рекуррентного платежа (был pending -> стал canceled)
+      if (subscriptionId && previousStatus === 'pending' && object.status === 'canceled') {
+        failedCharge = {
+          subscriptionId,
+          attempt: Number(object.metadata?.attempt ?? 0),
+          reason: object.cancellation_details?.reason,
+        };
+      }
+
       await client.query('COMMIT');
-    } catch (e) { await client.query('ROLLBACK'); throw e; }
-    finally { client.release(); }
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+
+    // Планируем задачи в BullMQ строго после успешного COMMIT в БД
+    if (subscriptionToRenew) {
+      await this.recurringProcessor.schedule(
+        subscriptionToRenew.id,
+        subscriptionToRenew.intervalMs,
+        0,
+        subscriptionToRenew.nextChargeAt.getTime(),
+      );
+    }
+
+    if (failedCharge) {
+      await this.recurringProcessor.handleChargeFailure(
+        failedCharge.subscriptionId,
+        failedCharge.attempt,
+        { reason: failedCharge.reason },
+      );
+    }
+
     return { accepted: true };
   }
+
+
 
   async getPayment(id: string) {
     const result = await this.db.query('SELECT id,external_id,status,amount,currency,created_at FROM payments WHERE id=$1 OR external_id=$1', [id]);
