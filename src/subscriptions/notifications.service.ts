@@ -16,7 +16,7 @@ export class NotificationsService {
     const tasks: Promise<unknown>[] = [];
 
     if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
-      tasks.push(fetch(`https://telegram.org{process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      tasks.push(fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ chat_id: process.env.TELEGRAM_CHAT_ID, text: message }),

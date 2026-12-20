@@ -2,7 +2,7 @@ import { BadRequestException, Body, Controller, OnModuleDestroy, Post, Req, UseG
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import type { Request } from 'express';
 import Redis from 'ioredis';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { PaymentsService } from '../payments/payments.service';
 
 @Controller('donations')
@@ -22,7 +22,7 @@ export class DonationsController implements OnModuleDestroy {
     if (!Number.isFinite(amount) || amount < 50 || Math.round(amount * 100) !== amount * 100) throw new BadRequestException('Минимальный донат — 50 ₽');
     const fingerprint = String(req.header('x-device-fingerprint') ?? '').trim();
     if (fingerprint.length < 8 || fingerprint.length > 200) throw new BadRequestException('Требуется X-Device-Fingerprint');
-    const fingerprintHash = await import('node:crypto').then(({ createHash }) => createHash('sha256').update(fingerprint).digest('hex'));
+    const fingerprintHash = createHash('sha256').update(fingerprint).digest('hex');
     const ipKey = `donation:ip:${req.ip ?? 'unknown'}`;
     const ipAttempts = await this.redis.incr(ipKey);
     if (ipAttempts === 1) await this.redis.expire(ipKey, 60);
