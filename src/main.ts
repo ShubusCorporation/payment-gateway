@@ -1,5 +1,6 @@
-import {ValidationPipe} from '@nestjs/common';
+import {Logger, ValidationPipe, type INestApplication} from '@nestjs/common';
 import {NestFactory} from '@nestjs/core';
+import type {Express} from 'express';
 import {AppModule} from './app.module';
 import 'dotenv/config';
 
@@ -19,6 +20,69 @@ BigInt.prototype.toJSON = function (this: bigint) {
   return this.toString();
 };
 
+interface RouteInfo {
+  method: string;
+  path: string;
+}
+
+interface ExpressLayer {
+  route?: {
+    path: string;
+    methods: Record<string, boolean>;
+  };
+}
+
+interface ExpressWithRouter extends Express {
+  router?: {stack?: ExpressLayer[]};
+  _router?: {stack?: ExpressLayer[]};
+}
+
+/**
+ * Logs all registered HTTP routes to the console in a table format and warns
+ * if any duplicate routes are detected (which would be silently shadowed by Express).
+ *
+ * @param app - Initialized NestJS application instance.
+ */
+function logRegisteredRoutes(app: INestApplication): void {
+  const logger = new Logger('RouterExplorer');
+  const expressApp = app.getHttpAdapter().getInstance<ExpressWithRouter>();
+
+  // Express 5 stores routes in `router.stack`, while Express 4 uses `_router.stack`
+  const router = expressApp.router ?? expressApp._router;
+  if (!router?.stack) {
+    return;
+  }
+
+  const routes: RouteInfo[] = [];
+
+  for (const layer of router.stack) {
+    if (!layer.route) {
+      continue;
+    }
+
+    const {path, methods} = layer.route;
+    const activeMethods = Object.keys(methods)
+      .filter(method => methods[method])
+      .map(method => method.toUpperCase());
+
+    for (const method of activeMethods) {
+      routes.push({method, path});
+    }
+  }
+
+  // Detect duplicate `METHOD /path` pairs across controllers
+  const seenRoutes = new Set<string>();
+  for (const route of routes) {
+    const routeKey = `${route.method} ${route.path}`;
+    if (seenRoutes.has(routeKey)) {
+      logger.warn(`Duplicate route detected: ${routeKey} (will be shadowed)`);
+    }
+    seenRoutes.add(routeKey);
+  }
+
+  console.table(routes);
+}
+
 async function bootstrap() {
   // Enable `rawBody` to preserve the unparsed request buffer (required for verifying payment gateway webhook signatures)
   const app = await NestFactory.create(AppModule, {rawBody: true});
@@ -37,9 +101,15 @@ async function bootstrap() {
   // Configure Express `trust proxy` to accurately resolve client IPs behind reverse proxies (e.g., Nginx, Cloudflare)
   app
     .getHttpAdapter()
-    .getInstance()
+    .getInstance<Express>()
     .set('trust proxy', Number(process.env.TRUST_PROXY_HOPS ?? 0));
 
   await app.listen(process.env.PORT ?? 3000);
+
+  // Print the route table on startup outside of production for easier debugging
+  if (process.env.NODE_ENV !== 'production') {
+    logRegisteredRoutes(app);
+  }
 }
-bootstrap();
+
+void bootstrap();
