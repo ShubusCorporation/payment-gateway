@@ -43,10 +43,19 @@ export class CheckoutController {
         color: #ffffff;
         border: 0;
         cursor: pointer;
+        /* Added smooth transition for disabled/hover states */
+        transition: background-color 0.2s, opacity 0.2s;
       }
 
-      button:hover {
+      /* Prevent hover effect when button is disabled */
+      button:hover:not(:disabled) {
         background: #064ec7;
+      }
+
+      /* Added visual feedback for disabled button state */
+      button:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
       }
 
       #payment-form {
@@ -55,6 +64,7 @@ export class CheckoutController {
 
       #message {
         color: #b00020;
+        margin-top: 12px;
       }
     </style>
   </head>
@@ -62,13 +72,16 @@ export class CheckoutController {
     <h1>Оплата</h1>
 
     <label for="amount">Сумма, ₽</label>
-    <input id="amount" type="number" min="1" step="0.01" value="100" />
+    <!-- Added 'required' attribute for basic HTML5 validation -->
+    <input id="amount" type="number" min="1" step="0.01" value="100" required />
 
     <label for="email">Email для чека</label>
-    <input id="email" type="email" required />
+    <!-- Added placeholder for better UX -->
+    <input id="email" type="email" placeholder="example@mail.ru" required />
 
     <label for="description">Позиция</label>
-    <input id="description" value="Оплата заказа" />
+    <!-- Added 'required' attribute -->
+    <input id="description" value="Оплата заказа" required />
 
     <button id="pay" type="button">Перейти к оплате</button>
 
@@ -78,19 +91,57 @@ export class CheckoutController {
     <script>
       window.DEFAULT_VAT_CODE = ${defaultVatCode};
     </script>
-    <script src="https://yookassa.ru/checkout-widget/v1/checkout-widget.js"></script>
+    <script src="https://yookassa.ru"></script>
     <script>
       const payButton = document.querySelector('#pay');
       const messageEl = document.querySelector('#message');
+      // Cached input references for validation and reuse
+      const amountInput = document.querySelector('#amount');
+      const emailInput = document.querySelector('#email');
+      const descriptionInput = document.querySelector('#description');
       let widget;
+
+      // Added client-side form validation before sending request
+      function validateForm() {
+        const amount = Number(amountInput.value);
+        const email = emailInput.value.trim();
+        const description = descriptionInput.value.trim();
+
+        if (!Number.isFinite(amount) || amount < 1) {
+          return 'Укажите корректную сумму (минимум 1 ₽)';
+        }
+
+        if (!email || !emailInput.checkValidity()) {
+          return 'Введите корректный email для получения чека';
+        }
+
+        if (!description) {
+          return 'Укажите наименование позиции';
+        }
+
+        return null;
+      }
 
       payButton.addEventListener('click', async () => {
         messageEl.textContent = '';
 
+        // Stop execution and display error if validation fails
+        const validationError = validateForm();
+        if (validationError) {
+          messageEl.textContent = validationError;
+          return;
+        }
+
+        // Lock the button and update label to prevent duplicate submissions
+        const originalButtonText = payButton.textContent;
+        payButton.disabled = true;
+        payButton.textContent = 'Загрузка...';
+
         try {
-          const amount = Number(document.querySelector('#amount').value);
-          const email = document.querySelector('#email').value;
-          const description = document.querySelector('#description').value;
+          const amount = Number(amountInput.value);
+          // Trim whitespace from text inputs before payload creation
+          const email = emailInput.value.trim();
+          const description = descriptionInput.value.trim();
 
           const items = [
             {
@@ -136,6 +187,10 @@ export class CheckoutController {
           await widget.render('payment-form');
         } catch (error) {
           messageEl.textContent = error.message;
+        } finally {
+          // Restore button state regardless of request outcome
+          payButton.disabled = false;
+          payButton.textContent = originalButtonText;
         }
       });
     </script>
