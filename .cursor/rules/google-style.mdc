@@ -1,0 +1,13 @@
+---
+description: Google Style Guide for TypeScript, HTML, and CSS in NestJS project
+globs: **/*.{ts,js,html,css}
+alwaysApply: true
+---
+
+Follow the Google TypeScript, JavaScript, and HTML/CSS Style Guides:
+- Use 2 spaces for indentation.
+- Write all code comments in English.
+- TypeScript/JS: single quotes, mandatory semicolons, named exports only (no `export default`), `import type` for types, avoid `any`.
+- Naming: `UpperCamelCase` for classes/types, `lowerCamelCase` for variables/methods, `CONSTANT_CASE` for constants.
+- CSS: lowercase hex colors, alphabetized properties, omit units for `0`, space after `:` and before `{`.
+- HTML: lowercase tags/attributes, double quotes for attributes.
