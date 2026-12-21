@@ -10,9 +10,9 @@
  * - `@Req()` — Injects the underlying platform request object (Express `Request`) to access custom properties added by middlewares/guards (e.g., `idempotencyKey`, `rawBody`).
  */
 
-import { Body, Controller, Get, Headers, Param, Post, Req } from '@nestjs/common';
-import { Request } from 'express';
-import { PaymentsService } from './payments.service';
+import {Body, Controller, Get, Headers, Param, Post, Req} from '@nestjs/common';
+import {Request} from 'express';
+import {PaymentsService} from './payments.service';
 
 /**
  * Extended Express Request interface including custom properties
@@ -67,10 +67,7 @@ export class PaymentsController {
    * @returns The updated payment object after capture.
    */
   @Post(':id/capture')
-  capture(
-    @Param('id') id: string,
-    @Headers('idempotency-key') key?: string,
-  ) {
+  capture(@Param('id') id: string, @Headers('idempotency-key') key?: string) {
     return this.payments.capture(id, key ?? `capture:${id}`);
   }
 
@@ -87,7 +84,7 @@ export class PaymentsController {
   refund(
     @Param('id') id: string,
     @Body('amount') amount: number,
-    @Headers('idempotency-key') key?: string,
+    @Headers('idempotency-key') key?: string
   ) {
     return this.payments.refund(id, amount, key ?? `refund:${id}:${amount}`);
   }

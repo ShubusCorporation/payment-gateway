@@ -1,6 +1,6 @@
-import { ValidationPipe } from '@nestjs/common';
-import { NestFactory } from '@nestjs/core';
-import { AppModule } from './app.module';
+import {ValidationPipe} from '@nestjs/common';
+import {NestFactory} from '@nestjs/core';
+import {AppModule} from './app.module';
 import 'dotenv/config';
 
 // Extend the global BigInt interface so TypeScript recognizes `toJSON` without `as any`
@@ -21,7 +21,7 @@ BigInt.prototype.toJSON = function (this: bigint) {
 
 async function bootstrap() {
   // Enable `rawBody` to preserve the unparsed request buffer (required for verifying payment gateway webhook signatures)
-  const app = await NestFactory.create(AppModule, { rawBody: true });
+  const app = await NestFactory.create(AppModule, {rawBody: true});
 
   /**
    * Enable global DTO validation via NestJS's built-in `ValidationPipe`.
@@ -32,7 +32,7 @@ async function bootstrap() {
    * - `whitelist: true` strips any properties not explicitly defined in the DTO.
    * - `transform: true` instantiates the DTO class from plain JSON and applies `@Type()` coercions.
    */
-  app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true }));
+  app.useGlobalPipes(new ValidationPipe({transform: true, whitelist: true}));
 
   // Configure Express `trust proxy` to accurately resolve client IPs behind reverse proxies (e.g., Nginx, Cloudflare)
   app

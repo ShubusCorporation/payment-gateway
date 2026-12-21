@@ -5,10 +5,10 @@ import {
   OnModuleDestroy,
   Post,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
-import { Pool } from 'pg';
-import { CreateSubscriptionDto } from '../dto/create-subscription.dto';
-import { RecurringProcessor } from './recurring.processor';
+import {randomUUID} from 'node:crypto';
+import {Pool} from 'pg';
+import {CreateSubscriptionDto} from '../dto/create-subscription.dto';
+import {RecurringProcessor} from './recurring.processor';
 
 @Controller('subscriptions')
 export class SubscriptionsController implements OnModuleDestroy {
@@ -48,7 +48,7 @@ export class SubscriptionsController implements OnModuleDestroy {
     const id = randomUUID();
 
     // Also typed query result <{ id: string }> instead of any
-    const inserted = await this.db.query<{ id: string }>(
+    const inserted = await this.db.query<{id: string}>(
       `
       INSERT INTO subscriptions (
         id,
@@ -79,17 +79,17 @@ export class SubscriptionsController implements OnModuleDestroy {
         body.paymentMethodId,
         Math.round(body.amount * 100),
         body.intervalDays,
-      ],
+      ]
     );
 
     if (!inserted.rowCount) {
       throw new BadRequestException(
-        'Способ оплаты не найден для клиента или не активен',
+        'Способ оплаты не найден для клиента или не активен'
       );
     }
 
     await this.recurring.schedule(id);
 
-    return { id, status: 'active' };
+    return {id, status: 'active'};
   }
 }

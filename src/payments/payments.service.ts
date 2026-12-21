@@ -1,26 +1,37 @@
-import { ConflictException, Injectable, NotFoundException, OnModuleDestroy, Inject, forwardRef } from '@nestjs/common';
-import { createHash, randomUUID } from 'node:crypto';
+import {
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  OnModuleDestroy,
+  Inject,
+  forwardRef,
+} from '@nestjs/common';
+import {createHash, randomUUID} from 'node:crypto';
 import Redis from 'ioredis';
-import { Pool } from 'pg';
-import { ReceiptAdapter, ReceiptItemInput } from './receipt.adapter';
-import { YooKassaProvider } from './yookassa.provider';
-import { PaymentRequest } from './payment-provider.interface';
-import { RecurringProcessor } from '../subscriptions/recurring.processor';
+import {Pool} from 'pg';
+import {ReceiptAdapter, ReceiptItemInput} from './receipt.adapter';
+import {YooKassaProvider} from './yookassa.provider';
+import {PaymentRequest} from './payment-provider.interface';
+import {RecurringProcessor} from '../subscriptions/recurring.processor';
 
 @Injectable()
 export class PaymentsService implements OnModuleDestroy {
-  private readonly redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379', { lazyConnect: true, maxRetriesPerRequest: 2 });
-  private readonly db = new Pool({ connectionString: process.env.DATABASE_URL });
+  private readonly redis = new Redis(
+    process.env.REDIS_URL ?? 'redis://127.0.0.1:6379',
+    {lazyConnect: true, maxRetriesPerRequest: 2}
+  );
+  private readonly db = new Pool({connectionString: process.env.DATABASE_URL});
 
   constructor(
     private readonly provider: YooKassaProvider,
     private readonly receipts: ReceiptAdapter,
     @Inject(forwardRef(() => RecurringProcessor))
-    private readonly recurringProcessor: RecurringProcessor,
+    private readonly recurringProcessor: RecurringProcessor
   ) {}
 
   async onModuleDestroy() {
-    if (this.redis.status === 'ready') await this.redis.quit().catch(() => undefined);
+    if (this.redis.status === 'ready')
+      await this.redis.quit().catch(() => undefined);
     else this.redis.disconnect();
     await this.db.end();
   }
@@ -38,7 +49,7 @@ export class PaymentsService implements OnModuleDestroy {
   async create(
     input: any,
     idempotencyKey: string,
-    mode: 'widget' | 'link' = 'widget',
+    mode: 'widget' | 'link' = 'widget'
   ) {
     const amount = Number(input.amount);
 
@@ -48,7 +59,7 @@ export class PaymentsService implements OnModuleDestroy {
       Math.round(amount * 100) !== amount * 100
     ) {
       throw new ConflictException(
-        'Сумма должна быть положительной и указана с точностью до копеек',
+        'Сумма должна быть положительной и указана с точностью до копеек'
       );
     }
 
@@ -74,7 +85,7 @@ export class PaymentsService implements OnModuleDestroy {
 
       if (value.requestHash !== requestHash) {
         throw new ConflictException(
-          'Ключ идемпотентности уже использован для другого запроса',
+          'Ключ идемпотентности уже использован для другого запроса'
         );
       }
 
@@ -88,19 +99,19 @@ export class PaymentsService implements OnModuleDestroy {
       '1',
       'PX',
       30000,
-      'NX',
+      'NX'
     );
 
     if (!claim) {
       const existing = await this.db.query(
         'SELECT request_hash, response FROM idempotency_records WHERE idempotency_key = $1',
-        [idempotencyKey],
+        [idempotencyKey]
       );
 
       if (existing.rowCount) {
         if (existing.rows[0].request_hash !== requestHash) {
           throw new ConflictException(
-            'Ключ идемпотентности уже использован для другого запроса',
+            'Ключ идемпотентности уже использован для другого запроса'
           );
         }
 
@@ -116,18 +127,18 @@ export class PaymentsService implements OnModuleDestroy {
       const reservation = await this.db.query(
         `INSERT INTO idempotency_records(idempotency_key, request_hash) VALUES ($1, $2)
          ON CONFLICT (idempotency_key) DO NOTHING RETURNING idempotency_key`,
-        [idempotencyKey, requestHash],
+        [idempotencyKey, requestHash]
       );
 
       if (!reservation.rowCount) {
         const existing = await this.db.query(
           'SELECT request_hash, response FROM idempotency_records WHERE idempotency_key = $1',
-          [idempotencyKey],
+          [idempotencyKey]
         );
 
         if (existing.rows[0].request_hash !== requestHash) {
           throw new ConflictException(
-            'Ключ идемпотентности уже использован для другого запроса',
+            'Ключ идемпотентности уже использован для другого запроса'
           );
         }
 
@@ -143,12 +154,12 @@ export class PaymentsService implements OnModuleDestroy {
       const receiptTotal = input.items.reduce(
         (sum: number, item: ReceiptItemInput) =>
           sum + Math.round(item.amount * 100) * item.quantity,
-        0,
+        0
       );
 
       if (receiptTotal !== Math.round(amount * 100)) {
         throw new ConflictException(
-          'Сумма позиций чека не совпадает с суммой платежа',
+          'Сумма позиций чека не совпадает с суммой платежа'
         );
       }
 
@@ -158,12 +169,12 @@ export class PaymentsService implements OnModuleDestroy {
       await this.db.query(
         `INSERT INTO payments(id, idempotency_key, provider, amount, currency, status) VALUES($1, $2, 'yookassa', $3, 'RUB', 'pending')
          ON CONFLICT(idempotency_key) DO NOTHING`,
-        [paymentId, idempotencyKey, total.toString()],
+        [paymentId, idempotencyKey, total.toString()]
       );
 
       const payment = await this.db.query(
         'SELECT id, external_id, status, amount, currency FROM payments WHERE idempotency_key = $1',
-        [idempotencyKey],
+        [idempotencyKey]
       );
       const local = payment.rows[0];
 
@@ -174,15 +185,15 @@ export class PaymentsService implements OnModuleDestroy {
           local.id,
           'payment.create.request',
           JSON.stringify(input),
-        ],
+        ]
       );
 
       const providerRequest: PaymentRequest = {
-        amount: { value: amount.toFixed(2), currency: 'RUB' },
+        amount: {value: amount.toFixed(2), currency: 'RUB'},
         description: String(input.description ?? 'Оплата заказа').slice(0, 128),
         confirmation:
           mode === 'widget'
-            ? { type: 'embedded' }
+            ? {type: 'embedded'}
             : {
                 type: 'redirect',
                 return_url:
@@ -194,7 +205,7 @@ export class PaymentsService implements OnModuleDestroy {
         save_payment_method: Boolean(input.savePaymentMethod),
         merchant_customer_id: String(input.customerId),
         receipt,
-        metadata: { local_payment_id: local.id },
+        metadata: {local_payment_id: local.id},
       };
 
       await this.db.query(
@@ -204,7 +215,7 @@ export class PaymentsService implements OnModuleDestroy {
           local.id,
           'payment.provider.create.request',
           JSON.stringify(providerRequest),
-        ],
+        ]
       );
 
       const external = local.external_id
@@ -213,7 +224,7 @@ export class PaymentsService implements OnModuleDestroy {
 
       await this.db.query(
         'UPDATE payments SET external_id = $1, status = $2, updated_at = now() WHERE id = $3',
-        [external.id, external.status, local.id],
+        [external.id, external.status, local.id]
       );
 
       await this.db.query(
@@ -223,7 +234,7 @@ export class PaymentsService implements OnModuleDestroy {
           local.id,
           'payment.create.response',
           JSON.stringify(external),
-        ],
+        ]
       );
 
       const response = {
@@ -237,14 +248,14 @@ export class PaymentsService implements OnModuleDestroy {
 
       await this.db.query(
         'UPDATE idempotency_records SET payment_id = $1, response = $2, updated_at = now() WHERE idempotency_key = $3',
-        [local.id, response, idempotencyKey],
+        [local.id, response, idempotencyKey]
       );
 
       await this.redis.set(
         cacheKey,
-        JSON.stringify({ requestHash, response }),
+        JSON.stringify({requestHash, response}),
         'EX',
-        86400,
+        86400
       );
 
       return response;
@@ -255,14 +266,26 @@ export class PaymentsService implements OnModuleDestroy {
 
   async handleWebhook(body: any, rawPayload: string) {
     if (!(await this.provider.verifyWebhook(body))) {
-      throw new ConflictException('Webhook не прошел проверку статуса в ЮKassa');
+      throw new ConflictException(
+        'Webhook не прошел проверку статуса в ЮKassa'
+      );
     }
     const object = body.object;
-    const externalPaymentId = body.event.startsWith('refund.') ? object.payment_id : object.id;
+    const externalPaymentId = body.event.startsWith('refund.')
+      ? object.payment_id
+      : object.id;
     const client = await this.db.connect();
 
-    let subscriptionToRenew: { id: string; intervalMs: number; nextChargeAt: Date } | null = null;
-    let failedCharge: { subscriptionId: string; attempt: number; reason?: string } | null = null;
+    let subscriptionToRenew: {
+      id: string;
+      intervalMs: number;
+      nextChargeAt: Date;
+    } | null = null;
+    let failedCharge: {
+      subscriptionId: string;
+      attempt: number;
+      reason?: string;
+    } | null = null;
 
     try {
       await client.query('BEGIN');
@@ -270,7 +293,7 @@ export class PaymentsService implements OnModuleDestroy {
       // Блокируем строку платежа и получаем его статус ДО прихода вебхука
       const found = await client.query(
         'SELECT id, status FROM payments WHERE external_id=$1 FOR UPDATE',
-        [externalPaymentId],
+        [externalPaymentId]
       );
       if (!found.rowCount) throw new NotFoundException('Платеж не найден');
 
@@ -278,22 +301,26 @@ export class PaymentsService implements OnModuleDestroy {
       const previousStatus = found.rows[0].status;
 
       if (body.event.startsWith('payment.')) {
-        await client.query('UPDATE payments SET status=$1,updated_at=now() WHERE id=$2', [
-          object.status,
-          paymentId,
-        ]);
+        await client.query(
+          'UPDATE payments SET status=$1,updated_at=now() WHERE id=$2',
+          [object.status, paymentId]
+        );
       }
 
       await client.query(
         'INSERT INTO payment_events(id,payment_id,event_type,raw_payload) VALUES($1,$2,$3,$4::jsonb)',
-        [randomUUID(), paymentId, body.event, rawPayload],
+        [randomUUID(), paymentId, body.event, rawPayload]
       );
 
       // Сохранение карты при первой оплате (ваш существующий код)
-      if (object.status === 'succeeded' && object.payment_method?.id && object.payment_method?.saved) {
+      if (
+        object.status === 'succeeded' &&
+        object.payment_method?.id &&
+        object.payment_method?.saved
+      ) {
         const requestEvent = await client.query(
           `SELECT raw_payload FROM payment_events WHERE payment_id=$1 AND event_type='payment.create.request' ORDER BY created_at DESC LIMIT 1`,
-          [paymentId],
+          [paymentId]
         );
         const requestPayload = requestEvent.rows[0]?.raw_payload ?? {};
         const contact = requestPayload.receipt?.customer ?? {};
@@ -306,7 +333,7 @@ export class PaymentsService implements OnModuleDestroy {
             object.payment_method.card?.last4 ?? null,
             contact.email ?? null,
             contact.phone ?? null,
-          ],
+          ]
         );
       }
 
@@ -333,12 +360,16 @@ export class PaymentsService implements OnModuleDestroy {
 
       // 1. Асинхронный успех рекуррентного платежа (был pending -> стал succeeded)
       const subscriptionId = object.metadata?.subscription_id;
-      if (subscriptionId && previousStatus !== 'succeeded' && object.status === 'succeeded') {
+      if (
+        subscriptionId &&
+        previousStatus !== 'succeeded' &&
+        object.status === 'succeeded'
+      ) {
         // Explicitly cast `$1::uuid` because `subscriptionId` arrives from gateway metadata as a plain string,
         // while `subscriptions.id` is defined as `@db.Uuid` in PostgreSQL.
         const subRes = await client.query(
           'SELECT id, interval_days FROM subscriptions WHERE id=$1::uuid AND active=true FOR UPDATE',
-          [subscriptionId],
+          [subscriptionId]
         );
 
         if (subRes.rowCount) {
@@ -347,15 +378,19 @@ export class PaymentsService implements OnModuleDestroy {
 
           await client.query(
             'UPDATE subscriptions SET next_charge_at=$1, updated_at=now() WHERE id=$2::uuid',
-            [nextChargeAt, subscriptionId],
+            [nextChargeAt, subscriptionId]
           );
 
-          subscriptionToRenew = { id: subscriptionId, intervalMs, nextChargeAt };
+          subscriptionToRenew = {id: subscriptionId, intervalMs, nextChargeAt};
         }
       }
 
       // 2. Асинхронный отказ рекуррентного платежа (был pending -> стал canceled)
-      if (subscriptionId && previousStatus === 'pending' && object.status === 'canceled') {
+      if (
+        subscriptionId &&
+        previousStatus === 'pending' &&
+        object.status === 'canceled'
+      ) {
         failedCharge = {
           subscriptionId,
           attempt: Number(object.metadata?.attempt ?? 0),
@@ -377,7 +412,7 @@ export class PaymentsService implements OnModuleDestroy {
         subscriptionToRenew.id,
         subscriptionToRenew.intervalMs,
         0,
-        subscriptionToRenew.nextChargeAt.getTime(),
+        subscriptionToRenew.nextChargeAt.getTime()
       );
     }
 
@@ -385,11 +420,11 @@ export class PaymentsService implements OnModuleDestroy {
       await this.recurringProcessor.handleChargeFailure(
         failedCharge.subscriptionId,
         failedCharge.attempt,
-        { reason: failedCharge.reason },
+        {reason: failedCharge.reason}
       );
     }
 
-    return { accepted: true };
+    return {accepted: true};
   }
 
   /**
@@ -402,7 +437,7 @@ export class PaymentsService implements OnModuleDestroy {
   async getPayment(id: string) {
     const result = await this.db.query(
       'SELECT id, external_id, status, amount, currency, created_at FROM payments WHERE id = $1 OR external_id = $1',
-      [id],
+      [id]
     );
 
     if (!result.rowCount) {
@@ -424,7 +459,7 @@ export class PaymentsService implements OnModuleDestroy {
   async capture(id: string, idempotencyKey: string) {
     const result = await this.db.query(
       'SELECT id, external_id, amount, currency, status FROM payments WHERE id = $1 OR external_id = $1',
-      [id],
+      [id]
     );
 
     if (!result.rowCount || !result.rows[0].external_id) {
@@ -439,19 +474,19 @@ export class PaymentsService implements OnModuleDestroy {
         randomUUID(),
         payment.id,
         'payment.capture.request',
-        JSON.stringify({ payment_id: payment.external_id }),
-      ],
+        JSON.stringify({payment_id: payment.external_id}),
+      ]
     );
 
     const external = await this.provider.capturePayment(
       payment.external_id,
       undefined,
-      idempotencyKey,
+      idempotencyKey
     );
 
     await this.db.query(
       'UPDATE payments SET status = $1, updated_at = now() WHERE id = $2',
-      [external.status, payment.id],
+      [external.status, payment.id]
     );
 
     await this.db.query(
@@ -461,7 +496,7 @@ export class PaymentsService implements OnModuleDestroy {
         payment.id,
         'payment.capture.response',
         JSON.stringify(external),
-      ],
+      ]
     );
 
     return {
@@ -489,13 +524,13 @@ export class PaymentsService implements OnModuleDestroy {
       Math.round(amount * 100) !== amount * 100
     ) {
       throw new ConflictException(
-        'Сумма возврата должна быть положительной и указана с точностью до копеек',
+        'Сумма возврата должна быть положительной и указана с точностью до копеек'
       );
     }
 
     const result = await this.db.query(
       'SELECT id, external_id FROM payments WHERE id = $1 OR external_id = $1',
-      [id],
+      [id]
     );
 
     if (!result.rowCount || !result.rows[0].external_id) {
@@ -510,15 +545,15 @@ export class PaymentsService implements OnModuleDestroy {
         'payment.refund.request',
         JSON.stringify({
           payment_id: result.rows[0].external_id,
-          amount: { value: amount.toFixed(2), currency: 'RUB' },
+          amount: {value: amount.toFixed(2), currency: 'RUB'},
         }),
-      ],
+      ]
     );
 
     const external = await this.provider.refund(
       result.rows[0].external_id,
-      { value: amount.toFixed(2), currency: 'RUB' },
-      idempotencyKey,
+      {value: amount.toFixed(2), currency: 'RUB'},
+      idempotencyKey
     );
 
     await this.db.query(
@@ -528,7 +563,7 @@ export class PaymentsService implements OnModuleDestroy {
         result.rows[0].id,
         'payment.refund.response',
         JSON.stringify(external),
-      ],
+      ]
     );
 
     return external;

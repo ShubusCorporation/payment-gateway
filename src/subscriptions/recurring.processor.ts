@@ -1,10 +1,10 @@
-import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Job, Queue, Worker } from 'bullmq';
+import {Injectable, OnModuleDestroy, OnModuleInit} from '@nestjs/common';
+import {Job, Queue, Worker} from 'bullmq';
 import Redis from 'ioredis';
-import { PaymentStatus, Prisma } from '../generated/prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
-import { YooKassaProvider } from '../payments/yookassa.provider';
-import { NotificationsService } from './notifications.service';
+import {PaymentStatus, Prisma} from '../generated/prisma/client';
+import {PrismaService} from '../prisma/prisma.service';
+import {YooKassaProvider} from '../payments/yookassa.provider';
+import {NotificationsService} from './notifications.service';
 
 const connection = {
   url: process.env.REDIS_URL ?? 'redis://127.0.0.1:6379',
@@ -37,7 +37,7 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly prisma: PrismaService,
     private readonly provider: YooKassaProvider,
-    private readonly notifications: NotificationsService,
+    private readonly notifications: NotificationsService
   ) {}
 
   /**
@@ -54,13 +54,13 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
    */
   async onModuleInit() {
     this.queue = new Queue<RecurringChargeJobData>('recurring-charges', {
-      connection: new Redis(connection.url, { maxRetriesPerRequest: null }),
+      connection: new Redis(connection.url, {maxRetriesPerRequest: null}),
     });
 
     this.worker = new Worker<RecurringChargeJobData>(
       'recurring-charges',
-      (job) => this.charge(job),
-      { connection: new Redis(connection.url, { maxRetriesPerRequest: null }) },
+      job => this.charge(job),
+      {connection: new Redis(connection.url, {maxRetriesPerRequest: null})}
     );
   }
 
@@ -80,16 +80,21 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
    *   duplicate jobs for the same cycle/attempt from being enqueued, while still allowing
    *   subsequent attempts (`attempt + 1`) or future cycles (new `cycleTimestamp`) to be scheduled.
    */
-  async schedule(subscriptionId: string, delayMs = 0, attempt = 0, cycleTimestamp?: number) {
+  async schedule(
+    subscriptionId: string,
+    delayMs = 0,
+    attempt = 0,
+    cycleTimestamp?: number
+  ) {
     const jobId = cycleTimestamp
       ? `sub-${subscriptionId}-${cycleTimestamp}-attempt-${attempt}`
       : undefined;
 
     await this.queue.add(
       'charge',
-      { subscriptionId, attempt },
+      {subscriptionId, attempt},
       {
-        ...(jobId ? { jobId } : {}),
+        ...(jobId ? {jobId} : {}),
         delay: delayMs,
         // Disable BullMQ's built-in retries: automatic retries would reuse the same `jobId`
         // and fire unconditionally on any error (at BullMQ's own backoff schedule).
@@ -98,7 +103,7 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
         attempts: 1,
         removeOnComplete: 1000,
         removeOnFail: 1000,
-      },
+      }
     );
   }
 
@@ -109,7 +114,7 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
   async handleChargeFailure(
     subscriptionId: string,
     attempt: number,
-    options: { reason?: string; errorMessage?: string; nextChargeAt?: Date },
+    options: {reason?: string; errorMessage?: string; nextChargeAt?: Date}
   ) {
     const insufficient =
       options.reason === 'insufficient_funds' ||
@@ -119,8 +124,8 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
       let cycleDate = options.nextChargeAt;
       if (!cycleDate) {
         const sub = await this.prisma.subscription.findFirst({
-          where: { id: subscriptionId, active: true },
-          select: { nextChargeAt: true },
+          where: {id: subscriptionId, active: true},
+          select: {nextChargeAt: true},
         });
         if (!sub) return;
         cycleDate = sub.nextChargeAt;
@@ -134,7 +139,7 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
         subscriptionId,
         retryDelayMs,
         attempt + 1,
-        cycleDate.getTime(),
+        cycleDate.getTime()
       );
 
       await this.notifications.send('subscription.dunning.retry_scheduled', {
@@ -152,7 +157,7 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
   }
 
   private async charge(job: Job<RecurringChargeJobData>) {
-    const { subscriptionId, attempt } = job.data;
+    const {subscriptionId, attempt} = job.data;
 
     // 1. Fetch active subscription details along with its active payment method.
     // The `active: true` checks act as a safeguard against charging subscriptions or cards
@@ -207,7 +212,7 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
     // 2. Idempotently create a local payment record (equivalent to INSERT ... ON CONFLICT DO UPDATE).
     // If this job is retried with the same key, `update: {}` performs a no-op and returns the existing record ID.
     const localPayment = await this.prisma.payment.upsert({
-      where: { idempotencyKey: chargeKey },
+      where: {idempotencyKey: chargeKey},
       update: {},
       create: {
         idempotencyKey: chargeKey,
@@ -216,7 +221,7 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
         currency: subscription.currency,
         status: PaymentStatus.pending,
       },
-      select: { id: true },
+      select: {id: true},
     });
 
     try {
@@ -225,18 +230,18 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
         data: {
           paymentId: localPayment.id,
           eventType: 'payment.recurring.request',
-          rawPayload: { subscriptionId, attempt },
+          rawPayload: {subscriptionId, attempt},
         },
       });
 
       const amountValue = (Number(subscription.amount) / 100).toFixed(2);
-      const { paymentMethod } = subscription;
+      const {paymentMethod} = subscription;
 
       // 4. Execute recurring charge request via YooKassa API
       const payment = await this.provider.chargeRecurring(
         paymentMethod.providerMethodId,
         {
-          amount: { value: amountValue, currency: subscription.currency },
+          amount: {value: amountValue, currency: subscription.currency},
           description: `Подписка ${subscription.id}`,
           capture: true,
           // Merchant-scoped internal customer identifier (e.g., primary key from our `users`/`customers` table).
@@ -253,14 +258,18 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
           },
           receipt: {
             customer: {
-              ...(paymentMethod.customerEmail ? { email: paymentMethod.customerEmail } : {}),
-              ...(paymentMethod.customerPhone ? { phone: paymentMethod.customerPhone } : {}),
+              ...(paymentMethod.customerEmail
+                ? {email: paymentMethod.customerEmail}
+                : {}),
+              ...(paymentMethod.customerPhone
+                ? {phone: paymentMethod.customerPhone}
+                : {}),
             },
             items: [
               {
                 description: `Подписка ${subscription.id}`.slice(0, 128),
                 quantity: '1',
-                amount: { value: amountValue, currency: subscription.currency },
+                amount: {value: amountValue, currency: subscription.currency},
                 // YooKassa VAT rate code required for 54-FZ fiscal receipts (defaults to `1` = No VAT / Без НДС;
                 // e.g., 2 = 0%, 3 = 10%, 4 = 20%, 7 = 5%, 8 = 7%)
                 vat_code: Number(process.env.DEFAULT_VAT_CODE ?? 1),
@@ -270,7 +279,7 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
             ],
           },
         },
-        chargeKey,
+        chargeKey
       );
 
       // 5. Atomically update the local payment status and store the raw gateway response
@@ -278,7 +287,7 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
         this.prisma.payment.updateMany({
           where: {
             id: localPayment.id,
-            status: { not: PaymentStatus.succeeded },
+            status: {not: PaymentStatus.succeeded},
           },
           data: {
             externalId: payment.id,
@@ -313,23 +322,32 @@ export class RecurringProcessor implements OnModuleInit, OnModuleDestroy {
         const nextChargeAt = new Date(Date.now() + intervalMs);
 
         await this.prisma.subscription.update({
-          where: { id: subscription.id },
-          data: { nextChargeAt },
+          where: {id: subscription.id},
+          data: {nextChargeAt},
         });
 
-        await this.schedule(subscription.id, intervalMs, 0, nextChargeAt.getTime());
+        await this.schedule(
+          subscription.id,
+          intervalMs,
+          0,
+          nextChargeAt.getTime()
+        );
         await this.notifications.send('subscription.charge.succeeded', {
           subscriptionId,
           paymentId: payment.id,
         });
-      } else if (payment.cancellation_details?.reason === 'insufficient_funds') {
-        throw Object.assign(new Error('Недостаточно средств'), { code: 'insufficient_funds' });
+      } else if (
+        payment.cancellation_details?.reason === 'insufficient_funds'
+      ) {
+        throw Object.assign(new Error('Недостаточно средств'), {
+          code: 'insufficient_funds',
+        });
       }
     } catch (error: any) {
       if (error.providerResponse?.status === 'canceled') {
         await this.prisma.payment.update({
-          where: { id: localPayment.id },
-          data: { status: PaymentStatus.canceled },
+          where: {id: localPayment.id},
+          data: {status: PaymentStatus.canceled},
         });
       }
 

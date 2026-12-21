@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import {Type} from 'class-transformer';
 import {
   IsInt,
   IsNotEmpty,
@@ -18,7 +18,7 @@ export class CreateSubscriptionDto {
   paymentMethodId: string;
 
   @Type(() => Number)
-  @IsNumber({ maxDecimalPlaces: 2 })
+  @IsNumber({maxDecimalPlaces: 2})
   @IsPositive()
   amount: number;
 
